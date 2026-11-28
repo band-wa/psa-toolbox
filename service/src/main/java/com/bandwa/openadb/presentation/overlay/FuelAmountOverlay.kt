@@ -172,9 +172,7 @@ object FuelAmountOverlay {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             type,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                    or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-                    or WindowManager.LayoutParams.FLAG_DIM_BEHIND
+            WindowManager.LayoutParams.FLAG_DIM_BEHIND
                     or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT,
         ).apply {
@@ -265,7 +263,7 @@ private fun FuelAmountContent(
                     indication = null,
                     onClick = {},
                 )
-                .padding(horizontal = 36.dp, vertical = 32.dp),
+                .padding(horizontal = 36.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
@@ -280,13 +278,13 @@ private fun FuelAmountContent(
                 fontSize = 16.sp,
                 color = colors.textColorSecondary,
             )
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(16.dp))
 
             FuelAmountInput(
                 initialAmount = initialAmount,
                 onAmountChange = { amount = it },
             )
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(16.dp))
 
             Row(
                 modifier = Modifier.width(360.dp),
