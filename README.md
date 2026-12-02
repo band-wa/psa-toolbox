@@ -89,7 +89,7 @@ psa-toolbox/
 ├── tools/aosp-car-stub/              # android.car 编译期桩源码（clean-room）
 ├── tools/android-car-boot/           # bootclasspath 版 android.car + 系统 CarService（官方 AVD 底座，见其 README）
 ├── tools/tbox-proxy/                 # TBOX D-Bus 温度 root 代理（C 源码 + 交叉编译脚本，产物入 assets）
-├── docs/                             # 架构文档、注释规范、截图
+├── docs/                             # 架构文档、代码风格、注释规范、截图
 └── gradle/                           # 版本目录与 Wrapper
 ```
 
@@ -238,7 +238,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 1. 提交信息遵循 `type(scope): 摘要`（如 `fix(service): 修复投屏偏移`），与现有提交风格保持一致；
 2. 跑通 `./gradlew :core:testDebugUnitTest :service:testDebugUnitTest :app:testDebugUnitTest` 与 `./gradlew :app:assembleRelease`；
 3. 不要提交 OTA 私有地址、AppKey 等敏感信息；
-4. 代码风格与注释语言保持与现有代码一致（中文注释、4 空格缩进），注释遵循 [docs/comment-style.md](docs/comment-style.md) 的极简规范。
+4. 代码风格与注释语言保持与现有代码一致（中文注释、4 空格缩进），注释遵循 [docs/comment-style.md](docs/comment-style.md) 的极简规范，代码风格见 [docs/code-style.md](docs/code-style.md)。
 
 ## 致谢
 
