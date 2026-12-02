@@ -19,6 +19,7 @@
 
 - `tools/aosp-car-stub/`：`android.car` 的 clean-room 桩源码（`build.sh` 手工编译），不参与 Gradle。
 - `tools/android-car-boot/`：bootclasspath 版 `android.car` 客户端（`api/build.sh` 手工编译成 jar）+ 系统 `com.android.car` 服务端（独立 Gradle 模块 `:tools:android-car-boot:service`）+ 官方 Google AVD 底座脚本（`avd/`：setup / run / provision / snapshot），方案与限制见其 README；仅用于本地测试模拟器，不参与主工程依赖。
+- `tools/tbox-proxy/`：TBOX D-Bus 温度 root 代理（`tboxproxyd.c` + `build.sh`）。`build.sh` 交叉编译 32 位 ARM PIE，产物直接写入 `app/src/main/assets/tboxproxyd`；需要 NDK r28、车机 dbus-1.0 头文件（`DBUS_DEV`）与车机 32 位 `libdbus-1.so`（`CAR_LIBS`），不参与 Gradle。重建方式见 §4。
 - `third_party/android-car-stub.jar`：上述桩的产物；`:app`、`:core`、`:service` 以 `compileOnly` 引入（`:app` 同时 `implementation`，见 §6）。
 - `verify/`：手工验证脚本与样本，不属于构建。
 - `docs/`：文档与截图。
@@ -48,6 +49,7 @@
 - `util/`：`ShellUtils`、`ProcessUtils`、`OpenSysSetting`、`CarGateway`、`FuelLedger`、`HookState`、`TTSHelper` 等。
 - `util/apk/`：APK 下载（`ApkDownloader`、`RemoteHttp`）。
 - `util/apktools/`：补丁工具链 `SmaliMod`、`SmaliAssembler`、`DexInjector`、`FastApkPacker`、`ApkInspector`、`ApkSignUtil`。
+- `util/tbox/`：TBOX D-Bus 机油温度子系统（`LocalAdbClient`、`RootShell`、`TboxRootProxyManager`、`TboxFrameBytes`、`OilTemperatureScale`），通过 root 代理只读车机 TBOX 的油温/冷却液温度等原始数据，见下节。
 - `entity/`：数据模型（如 `MusicPlayer`）。
 - 一线约束：`:core` 不依赖 `:ui` / `:service` / `:app`，不出现 Compose、Activity、Service、Receiver。已用 grep 验证当前不违反。
 
@@ -81,6 +83,44 @@
 2. **服务启动**：用 `:service` 的 `ServiceLauncher`（`startProjection`、`showQRCode`），由它统一拉起 `PSAToolBoxService` / `PicHttpServerHost`。不要自己拼 `Intent` 直接 `startService`——`MainActivity` 协议弹窗里的直接 `startService(PSAToolBoxService)` 是现存例外，新增代码不要照抄。服务内交互用 `ToolBoxServiceWrapper`。
 3. **安装/补丁**：安装与卸载走 `:service` 的 `ApkInstaller`；重打包/注入走 `ModApk`，不要自建 `PackageInstaller` 或另写注入流程。
 
+### `:core` 的 TBOX 温度子系统（`util/tbox/`）
+
+原厂 TBOX 的油温不在 `android.car` VHAL 里，只存在于 TBOX session bus 的信号 `com.yuantel.tbox.mcu` / `comdata_mcutohal`（`ay` 字节数组）中。读它需要 root 权限，故采用「无线 ADB + su 提权 + 独立 root 代理 + 状态文件轮询」：
+
+| 类 | 职责 |
+| --- | --- |
+| `LocalAdbClient` | 手写 ADB transport（CNXN / AUTH / OPEN / WRTE / OKAY / CLSE / FAIL），直连本机 `127.0.0.1:5555` 的 adbd 并复用 shell 通道；不依赖 `adb` 二进制、不走 `adb root`。 |
+| `RootShell` | 以车机 AOSP 9 唯一可用的 `su 0 sh -c '<script>'` 形式包装 root 命令，配合 sentinel 标记识别输出通道是否错位。 |
+| `TboxRootProxyManager` | 单例状态机（Idle / Starting / Connected / Error）：检查/按需开启无线 ADB（`service.adb.tcp.port`）→ 用 `su 0` 探测 root → 部署并启动代理 → 每 500 ms 轮询状态文件 → 页面退出时杀代理并恢复 ADB 原状；含代理存活探测与状态文件 `ver` 协议版本握手（`MIN_SUPPORTED_STATE_VERSION = 3`，旧代理会被重启替换）。 |
+| `TboxFrameBytes` | 解析代理写出的整帧 `hex=`（≤64B），同时抽取油温 `[12]` 与冷却液温度 `[11]`，两路温度同源；客户端温度展示只取帧解析结果。 |
+| `OilTemperatureScale` | 原始 1B → 摄氏度：`℃ = raw − 40`（油温与冷却液温度同式）；`0x00`/`0xFF` 视为边界值显示 `--`。 |
+
+端到端数据流：
+
+```
+维护诊断页可见
+  └─ ToolsSettingsViewModel.onPageVisible()
+       └─ TboxRootProxyManager.ensureStarted()
+            ├─ 本机无线 ADB 127.0.0.1:5555（未开启时 ADBControl 临时开启）
+            ├─ ADB shell 内 su 0 sh -c：部署 /data/local/tmp/.tboxproxyd 并后台启动
+            │    └─ 代理读 /tbox/.default-msgbus-session-address
+            │         └─ 连 TBOX session bus，订阅 com.yuantel.tbox.mcu 的 comdata_mcutohal
+            │              └─ 命中 0x24 0x10 或 0x24 0x06 帧（len ≥ 13）
+            │                   └─ 原子写状态文件（app filesDir/tbox_oil_state）
+            │                        ts/ok/raw/len/sigs/comdata/ver=3/hex/msg（hex 仅命中帧写入）
+            └─ 每 500 ms 读状态文件 → State.Connected(frame: FrameBytes?)（温度取 hex：油温 [12] / 冷却液温度 [11]）
+                 └─ 维护诊断页：机油温度 / 冷却液温度（已标定）
+```
+
+约束与边界：
+
+- 状态文件 `raw=` 仅由代理写入、供诊断，客户端不用于温度展示（两路温度统一从 `hex=` 的同一帧解析）。
+- 仅面向特定 PSA 车机 Android 9；要求 `adb shell` 身份可通过 `su 0 sh -c` 提权（本车 AOSP 9 su 的 uid 形式）；不使用 `adb root`，adbd 不重启。
+- 代理是 32 位 ARM PIE，动态依赖车机 `/system/lib/libdbus-1.so`（NEEDED：`libdbus-1.so`、`liblog.so`、`libdl.so`、`libc.so`）；启动脚本显式设置 `LD_LIBRARY_PATH=/system/lib`，不能直接跑在 64 位设备或普通模拟器上。
+- 非目标帧、非 `comdata_mcutohal` 信号只写 stderr 诊断，不写状态文件，避免覆盖已显示的有效值。
+- 状态文件带 `ver` 字段；旧版代理（不写 `ver`）会被存活探测识别为过旧并重启替换，保证 APK 升级后自动换新代理。
+- 页面退出由 `stopAndRestore` 杀代理并恢复 ADB；失败/异常不弹 UI，只进 logcat（`TboxRootProxy*`）与代理日志 `/data/local/tmp/.tboxproxyd.log`。
+
 ## 3. 资源 / Manifest / DI / Assets 归属
 
 | 内容 | 位置 | 说明 |
@@ -90,7 +130,7 @@
 | 功能图标 | `:ui` `res/drawable/ic_*.xml` | 被 feature 共用，故放 ui；新增 Tab 图标放这里。 |
 | 服务通知小图标 | `:service` `res/mipmap/ic_service_launcher.png` | `PSAToolBoxService.setSmallIcon(...)` 使用。 |
 | 字符串/样式/颜色/无障碍配置 | `:app` `res/values`、`res/xml` | Manifest 引用的 `app_name`、`service_name`、`@style/AppTheme`、`@xml/accessibility_hvac_monitor` 都在 app。 |
-| `assets/` | `:app/src/main/assets/` | `index.html`/`css`/`upload_*.html`、`ass.mp3`、`modapk/<pkg>/config.json`（注入配置）、`keystore.jks`（运行时签名）。 |
+| `assets/` | `:app/src/main/assets/` | `index.html`/`css`/`upload_*.html`、`ass.mp3`、`modapk/<pkg>/config.json`（注入配置）、`keystore.jks`（运行时签名）、`tboxproxyd`（TBOX 温度 root 代理，ELF32 ARM PIE，动态依赖车机 `libdbus-1.so`）。 |
 | `hook.dex` | 不提交；生成于 `:hook/build/outputs/hook/`，由 `syncHookDex` 复制到 `:app/build/generated/hookAssets/hook/` | `ModApk` 通过 `context.assets.open("hook/hook.dex")` 读取。 |
 | 构建签名 | `:app/keystore.jks`（alias `bandwa`） | debug 与 release 共用同一签名配置（Google 测试平台签名）。 |
 | Hilt 根 | `:app` `PSAHelperApplication` + `di/ApplicationModule.kt` | 全应用唯一 `@HiltAndroidApp`；`SharedPreferences` 在此 `@Singleton` 提供。 |
@@ -119,7 +159,8 @@ gradlew :hook:hookDex                           :: 只重建 hook.dex
 gradlew :service:testDebugUnitTest -Dpatch.fixtures=<目录> -Dpatch.fixtures.limit=<n>
 ```
 
-- 单测现状：`:core` 只有 `ApkDownloaderTest`；`:service` 有 `HvacWindowEventHubTest` 与 `PatchRegressionTest`（补丁回归，靠 `-Dpatch.fixtures` 提供样本，`:core`/`:service` 的 Test 任务已 `dependsOn(":hook:hookDex")` 并配 4g 堆）；`:app/src/test` 目前是空目录，`:app:testDebugUnitTest` 只是保持 CI 地位，没有用例。
+- 单测现状（JVM，无需设备）：`:core` 6 个测试类共 63 个用例——`ApkDownloaderTest`（3）、`LocalAdbClientTest`（17）、`RootShellTest`（10）、`TboxRootProxyManagerTest`（21）、`TboxFrameBytesTest`（7）、`OilTemperatureScaleTest`（5）；`:service` 有 `HvacWindowEventHubTest` 与 `PatchRegressionTest`（补丁回归，靠 `-Dpatch.fixtures` 提供样本，`:core`/`:service` 的 Test 任务已 `dependsOn(":hook:hookDex")` 并配 4g 堆）；`:app/src/test` 目前是空目录，`:app:testDebugUnitTest` 只是保持 CI 地位，没有用例。命令：`./gradlew :core:testDebugUnitTest :service:testDebugUnitTest`，编译检查 `./gradlew :app:compileDebugKotlin`。
+- root 代理重建（非 Gradle，产物直接入库到 assets）：设置 `NDK`（NDK r28 的 `armv7a-linux-androideabi28-clang`）、`DBUS_DEV`（车机 dbus-1.0 开发头文件）、`CAR_LIBS`（车机 32 位 `libdbus-1.so` 所在目录）后执行 `tools/tbox-proxy/build.sh`，输出写入 `app/src/main/assets/tboxproxyd`；代理为 32 位 ARM PIE，需在目标车机环境最终验证。
 
 ### hook.dex 生成与同步链路
 
@@ -176,3 +217,4 @@ Hook.java + AIDL
 - **hook.dex 只有一份**：`hookDex` 基于 `compileDebugJavaWithJavac`，release 包经 `syncHookDex` 复用同一份 debug 产物；hook 代码与构建类型无关，这是有意的简化。
 - **签名单证书**：构建签名 `:app/keystore.jks`（debug/release 共用）与运行时签名 `:app/src/main/assets/keystore.jks`（`ApkSignUtil` 给重打包 APK 签名）是同一份 Google 测试平台签名证书的两个副本。
 - **CI 只做编译 + 单测**：没有 ktlint/detekt/lint 门禁，`:app` 单测为空，覆盖主要靠 `:core`/`:service`；`:service` 的补丁回归测试需要 fixtures，CI 未传该参数；`:tools:android-car-boot:service` 只做 `assembleDebug` 编译检查，另构建 bootclasspath 客户端 jar 验证链路（不产出发布件）。
+- **TBOX 温度子系统强依赖车机环境**：`util/tbox/` 只在特定 PSA 车机 Android 9 上验证；需要无线 ADB 可开启且 `adb shell` 身份可通过 `su 0 sh -c` 提权（不走 `adb root`、adbd 不重启）；提权失败不在页面上提示，只写 logcat 与代理日志。代理为 32 位 ARM PIE，动态依赖车机 `/system/lib/libdbus-1.so`，无法在 64 位设备或普通模拟器运行；状态文件带协议版本 `ver`（当前 3），旧代理会被存活探测识别并重启替换。代理异常只写 logcat（`TboxRootProxy*`）与 `/data/local/tmp/.tboxproxyd.log`，UI 不弹窗，排查时看日志。

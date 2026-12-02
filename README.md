@@ -43,7 +43,7 @@ PSA 工具箱是一个运行在标致 / 雪铁龙车机（Android 9）上的系�
 | **导航助手** | 高德车机版签名安全检测、一键激活、方控短按 / 长按绑定 |
 | **仪表投屏** | 镜像投屏、独立副屏应用投屏、画面位置 / 缩放调整、开机自动投屏、右滚轮长按快捷开关 |
 | **油耗账本** | 加油自动识别（VHAL 油量 / 里程）、悬浮窗金额录入、手动补录、百公里油耗、每公里油费、油箱容量设置 |
-| **维护诊断** | 车况只读展示（VIN / 总里程 / 油量 / 续航 / 瞬时油耗 / 转角 / 车速 / 档位）、仅解锁后备箱、重载 U 盘、缓存清理、大文件扫描、核心件修复 |
+| **维护诊断** | 车况只读展示（VIN / 总里程 / 油量 / 续航 / 瞬时油耗 / 转角 / 车速 / 档位）、TBOX D-Bus 温度（机油温度 / 冷却液温度，只读）、仅解锁后备箱、重载 U 盘、缓存清理、大文件扫描、核心件修复 |
 | **专家模式** | LIST 键 360 全景开关、兼容模式、新装应用自动赋权、MTK 日志开关、开机脚本、开机自启动管理 |
 | **关于软件** | 版本信息、贡献者、赞赏码 |
 
@@ -65,6 +65,7 @@ PSA 工具箱是一个运行在标致 / 雪铁龙车机（Android 9）上的系�
 | 语言 / UI | Kotlin 1.9.25、Jetpack Compose（Material 3）、自研液态玻璃组件 |
 | 架构 | 多模块（`:app` / `:core` / `:ui` / `:service` / `:hook`）、单 Activity + 9 Tab、MVI（UIState + StateFlow）、Hilt、Coroutines / Flow |
 | 车控 | `android.car` `CarPropertyManager`（进程内单连接网关 + 订阅重放），编译期使用 clean-room 桩；[官方 AVD 底座](tools/android-car-boot/README.md) 注入真实 `android.car` + 系统 CarService，运行时 parent-first 覆盖桩、直接走真实链路 |
+| TBOX 温度 | 维护诊断页的机油温度/冷却液温度等只读数据来自 TBOX D-Bus（`com.yuantel.tbox.mcu` 的 `comdata_mcutohal`）：无线 ADB + `su 0 sh -c` 部署 32 位 ARM root 代理，代理订阅信号后写状态文件，app 每 500 ms 轮询解析 |
 | 系统集成 | Bootclasspath 注入：把 `android.car` 客户端放进 boot class path、`com.android.car` 服务端装为系统应用。底座为 Google 官方 Android 9 userdebug AVD（替换 bootclasspath jar + 删 boot image 槽位的最小机制）；仅测试模拟器，真车勿装 |
 | 热补丁 | google/smali 3.0.10（dexlib2 / baksmali）、zipflinger 零拷贝重打包、apksig v2 签名 |
 | 网络 / 二维码 | OkHttp、NanoHTTPD（局域网扫码上传）、ZXing |
@@ -80,13 +81,14 @@ psa-toolbox/
 │       ├── assets/modapk/            # 原厂核心件的补丁配置（config.json）
 │       ├── assets/                   # 上传页、运行时签名 keystore、提示音
 │       └── res/xml/                  # 无障碍服务等配置
-├── core/                             # 基础能力：util、entity、APK 下载校验、DEX 工具
+├── core/                             # 基础能力：util、entity、APK 下载校验、DEX 工具、TBOX D-Bus 温度链路
 ├── ui/                               # Compose 主题、通用组件、通用弹窗、图标资源
 ├── service/                          # 常驻服务、投屏、hook 桥、安装执行、扫码上传
 ├── hook/                             # 注入到宿主应用的 hook.dex（AIDL 通信桥）
 ├── third_party/android-car-stub.jar  # android.car 编译期桩
 ├── tools/aosp-car-stub/              # android.car 编译期桩源码（clean-room）
 ├── tools/android-car-boot/           # bootclasspath 版 android.car + 系统 CarService（官方 AVD 底座，见其 README）
+├── tools/tbox-proxy/                 # TBOX D-Bus 温度 root 代理（C 源码 + 交叉编译脚本，产物入 assets）
 ├── docs/                             # 架构文档、注释规范、截图
 └── gradle/                           # 版本目录与 Wrapper
 ```
@@ -184,7 +186,7 @@ psa.donationQr=/path/to/your/donation.png
 ### 测试
 
 ```bash
-# 单元测试（core：下载/校验；service：补丁回归与窗口事件；app 暂无测试）
+# 单元测试（core：下载/校验 + TBOX ADB/代理/帧解析/温标，6 个测试类共 63 个用例；service：补丁回归与窗口事件；app 暂无测试）
 ./gradlew :core:testDebugUnitTest :service:testDebugUnitTest :app:testDebugUnitTest
 
 # 补丁回归测试（可选）：对真实样本 APK 跑完整的 dexlib2 重建
@@ -221,6 +223,8 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 - 独立投屏依赖副屏与 Android 9 的 `am display move-stack`；镜像投屏依赖 `createVirtualDisplay`。
 - 热补丁为文本匹配 + 结构化注入，固件升级后可能失效；升级后如提示“核心组件版本过低”，需要重新适配补丁。
 - 性能参考（release 版，Android 9 模拟器）：常驻 PSS ≈ 47 MB，空闲 CPU ≈ 0.2% 单核；开启无障碍空调前台监控后按窗口事件驱动，无 500 ms 高频轮询。
+- TBOX 机油温度/冷却液温度等只读数据需车机已开启无线 ADB 调试，且 `adb shell` 身份可通过 `su 0 sh -c` 提权；root 代理为 32 位 ARM PIE，动态依赖车机 `/system/lib/libdbus-1.so`，仅适配特定 PSA 车机 Android 9。
+- 机油温度/冷却液温度按 `℃ = raw − 40` 换算（两路同式），`0x00`/`0xFF` 视为无效显示 `--`。
 
 ## 贡献指南
 

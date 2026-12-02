@@ -10,6 +10,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,6 +47,11 @@ fun ToolsSettingsRoute(
     viewModel: ToolsSettingsViewModel = hiltViewModel(),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+    DisposableEffect(viewModel) {
+        viewModel.onPageVisible()
+        onDispose { viewModel.onPageHidden() }
+    }
 
     ToolsSettingsScreen(
         uiState = uiState,
@@ -283,6 +289,24 @@ fun ToolsSettingsScreen(
                     color = AppTheme.colors.textColorPrimary
                 )
             }
+
+            Column(modifier = Modifier.padding(start = 80.dp)) {
+                SelectionText(text = "机油温度")
+                Text(
+                    text = uiState.engineOilTemperature,
+                    style = AppTheme.typography.headlineLarge,
+                    color = AppTheme.colors.textColorPrimary
+                )
+            }
+
+            Column(modifier = Modifier.padding(start = 80.dp)) {
+                SelectionText(text = "冷却液温度")
+                Text(
+                    text = uiState.coolantTemperature,
+                    style = AppTheme.typography.headlineLarge,
+                    color = AppTheme.colors.textColorPrimary
+                )
+            }
         }
 
         SelectionText(
@@ -349,7 +373,7 @@ fun ToolsSettingsScreenPreview() {
         ToolsSettingsScreen(
             uiState = ToolsSettingsUIState(),
             changeOnlyUnlockTrunk = {},
-            fixUDisk = {}
+            fixUDisk = {},
         )
     }
 }
@@ -420,3 +444,4 @@ private fun formatSize(bytes: Long): String {
     val g = m / 1024
     return "$g GB"
 }
+
