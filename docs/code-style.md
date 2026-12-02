@@ -36,7 +36,7 @@ Gradle 模块：`:app`（壳 + feature）、`:core`（纯业务与系统能力�
 - 包名：`com.bandwa.openadb.<module>.<层>`，全小写，与目录一致。
 - 类/对象/接口：`UpperCamel`；无状态工具用 `object`（如 `ADBControl`、`ShellUtils`）。
 - 函数/属性/局部变量：`lowerCamel`；布尔值/判断型用 `is`/`has`/`should` 前缀（`shouldRunUserSh`、`isOnlyUnlockTrunk`、`isProxyStateUsable`）。
-- 常量：`UPPER_SNAKE_CASE`，放 `companion object` 或 `object` 内；日志 tag 用 `private const val TAG = "Xxx"`（本仓库统一放 companion/object，不散落在文件顶层）。
+- 常量：`UPPER_SNAKE_CASE`；日志 tag 与跨文件共享的常量放 `companion object` 或 `object` 内；仅本文件使用的私有常量可放文件顶部。
 - Compose 颜色 token/资源名：`snake_case`（`success_500`、`md_theme_dark_surfaceTint`）。
 - 回调参数：`onXxx`，lambda 参数放在参数列表最后；可复用组件 `modifier: Modifier = Modifier` 放第一个参数。
 - 文件名 = 主类名；一个文件一个公开类/对象。
