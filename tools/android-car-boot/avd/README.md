@@ -66,7 +66,7 @@
 - `/init.zygote64_32.rc` 与 `/init.environ.rc` 保持原版（sha256 `93c8ecbd…` / `2d8a8381…`）；
 - `pm path com.android.car` 指向 `/system/app/CarService/CarService.apk`；
 - probe 应用 logcat（tag `CARPROBE`）输出 `CAR_LOADED_FROM=java.lang.BootClassLoader`（仅当提供 probe APK）；
-- APP（仅当提供 `--apk`，或设备已安装该包）：`provision.py --verify` 会自动拉起 APP → 点掉系统
+- APP（仅显式运行 `provision.py --verify` 并且设备已安装该包时执行 UI 连通性校验）：脚本会自动拉起 APP → 点掉系统
   「兼容性」对话框 → 同意使用协议（首启按钮带倒计时）→ 打开「维护诊断」页，再按 logcat `CarGateway`
   或 `dumpsys … Client AppBindRecord` 判定连通。CarGateway 只在该页的 ViewModel 里初始化，停在主界面
   不算数；shell 不能直接 `am startservice`（`PSAToolBoxService` 未导出）；UI 自动化走不通时该项记 `SKIP`
@@ -168,7 +168,7 @@ python tools\android-car-boot\avd\provision.py --dry-run
 # 完整注入：root/remount → 备份原版（首次）→ 换 jar → 删槽位 → 系统化服务 → 重启 → 校验
 python tools\android-car-boot\avd\provision.py
 
-# 可选：顺便安装 APP（-PavdAbi 构建）并校验 CarGateway；安装/指定 probe
+# 可选：顺便安装 APP（Windows 用 -PavdAbi 构建）并设置仅 AVD 的初始偏好；安装/指定 probe
 python tools\android-car-boot\avd\provision.py --apk app\build\outputs\apk\debug\app-debug.apk
 python tools\android-car-boot\avd\provision.py --probe-apk verify\bootinject\out\probe-app.apk
 
@@ -197,10 +197,10 @@ python tools\android-car-boot\avd\provision.py --rollback
   （`root:root 0644`、`restorecon`），设备端 sha256 与本地一致才继续；
 - 删除 `/system/framework/x86_64/boot-android.test.base.*` 并确认 0 个残留；
 - 服务 APK 放到 `/system/app/CarService/CarService.apk`；若 `com.android.car` 当前在 `/data/app` 先卸载；
-- 可选 `adb install -r -d` 安装 APP；
+- 传 `--apk` 可安装 APP，随即仅在核实的本机 AVD 内预置 `storage_optimize=false`，再重启，避免启动时尝试写真实车机日志路径。常规注入不启动 APP，也不接受使用协议；
 - `adb reboot` 后等 `sys.boot_completed=1`（默认最长 600s）；校验前自动 `adb root`
   （重启后 adbd 掉回 shell，否则 `/init*.rc` 读不到）；
-- 校验（见第 1 节判据）；不通过抛错并退出码 `2`；
+- 常规注入校验系统配置（见第 1 节判据）；不通过抛错并退出码 `2`。APP 的 CarGateway UI 检查仅由显式 `--verify` 触发；该旧检查会点击使用协议。
 - 注入阶段任意异常自动回滚：还原 jar+槽位、删 CarService、卸载 `com.android.car`、重启。
 - 状态写入 `tools/android-car-boot/build/avd-provision-state.json`（时间、serial、产物 sha256、改动、校验结果）。
 
@@ -309,7 +309,7 @@ PowerShell 风格（`-AvdName`）两种拼写；布尔型参数还接受 `1/true
 | `setup.sh` | `--avd-name`（默认 `psa_api28`）、`--sdk-root`、`--java-home`、`--force`、`--verify-only`、`--skip-sdk-install`、`--dry-run`、`-h` |
 | `run.sh` | `--avd-name`、`--port`（偶数 `5554`–`5584`，默认 `5554`）、`--sdk-root`、`--window`（默认开启，`--window=0` 为 headless）、`--gpu`（默认 `auto`）、`--no-snapshot`、`--writable-system`、`--timeout-sec`（300）、`--status`、`--stop`、`--restart`、`--dry-run`、`-h` |
 | `snapshot.sh` | `--avd-name`、`--zip-path`、`--sdk-root`、`--no-stop`、`--keep-stage`、`--force`、`--dry-run`、`--timeout-sec`（120）、`--checksum-max-mb`（64）、`-h` |
-| `provision.py` | 互斥 `--verify` / `--rollback` / `--dry-run` / `--print-device-info`，另有 `--serial`、`--adb`、`--abi`、`--api-jar`、`--service-apk`、`--apk`、`--probe-apk`、`--probe-wait`、`--no-reboot`、`--timeout`（600）、`--force` |
+| `provision.py` | 互斥 `--verify` / `--init-app` / `--rollback` / `--dry-run` / `--print-device-info`，另有 `--avd-name`、`--serial`、`--adb`、`--abi`、`--api-jar`、`--service-apk`、`--apk`、`--probe-apk`、`--probe-wait`、`--no-reboot`、`--timeout`（600）、`--force` |
 
 `macos-common.sh` 是被 source 的公共库（日志、SDK/JDK/adb/emulator 探测、AVD 启停、空间检查），不直接执行。
 
@@ -333,10 +333,12 @@ bash ./gradlew :app:assembleDebug -PavdAbi
 bash tools/android-car-boot/avd/setup.sh
 bash tools/android-car-boot/avd/run.sh                 # 冷启动后等 sys.boot_completed=1
 
-# 3. 注入 + 校验（注入后自动 reboot）；需要 APP CarGateway 校验时给第 1 条加
-#    --apk app/build/outputs/apk/debug/app-debug.apk（须先构建 APP）
+# 3. 注入并校验系统（注入后自动 reboot）。也可给第一条加 --apk 指定已有的 APP APK：
+#    在 Apple Silicon 上通常可直接用 arm64-v8a 的 Release APK，无需 -PavdAbi。
 python3 tools/android-car-boot/avd/provision.py
-python3 tools/android-car-boot/avd/provision.py --verify
+# 已经手工安装 APP、希望只补初始偏好而不重装/重启时（按实际 AVD 名和串号替换）：
+python3 tools/android-car-boot/avd/provision.py --init-app --avd-name psa_api28 --serial emulator-5554
+# 然后手动打开 APP；脚本没有代你处理使用协议。
 
 # 4. 状态 / 停止 / 快照；回滚成原版用 --rollback
 bash tools/android-car-boot/avd/run.sh --status
@@ -357,6 +359,13 @@ bash tools/android-car-boot/avd/snapshot.sh
 `-avd <name>` 的 emulator 进程，不会碰其他实例。
 
 ### 8.3 注入、校验与回滚（ABI 自适应）
+
+APP 的“存储空间优化”默认尝试阻止实际车机写入日志。官方 Android 9 AVD 不具备同样的目录权限，
+未关闭时 APP 可能在首屏前崩溃。传 `--apk` 的正常注入会在安装后预置 `storage_optimize=false`；
+若 APK 已安装，则在 APP 关闭时单独运行 `--init-app`（必须指定正确的 `--avd-name` 和 `--serial`）。
+独立模式不需要构建仿真配套文件，不重装 APK、不重启或打开 APP，不修改其他偏好或 `first_launch`，
+不会接受使用协议，也不影响真车上的应用默认值。已有偏好先在本机构建目录留一份独立备份；
+如果 Android 自带的 `.xml.bak` 尚待恢复，脚本拒绝覆盖。
 
 `provision.py` 先读 `ro.product.cpu.abi` / `ro.product.cpu.abilist`，再决定槽位目录：
 
@@ -387,7 +396,7 @@ size+sha256、`verified: true`）。`--print-device-info` 只读地打印 ABI/�
 | 4 | `/init.zygote64_32.rc` sha256 = `93c8ecbd…` | 原版系统文件未被改动（两种 ABI 同指纹） |
 | 5 | `/init.environ.rc` sha256 = `2d8a8381…` | 同上 |
 | 6 | `pm path com.android.car` == `/system/app/CarService/CarService.apk` | 模拟服务成功移到 system 分区，重启后生效 |
-| 7 | （可选，传了 `--apk` 或设备已安装该包）CarGateway 连通：logcat `Subscribed 0x21400978 rate=1.0` / logcat `connected` / `dumpsys` 的 `Client AppBindRecord com.bandwa.openadb` 任一命中 | 首次启动自动点「同意」使用协议并打开「维护诊断」页 |
+| 7 | （可选，仅显式运行 `--verify` 且设备已安装该包）CarGateway 连通：logcat `Subscribed 0x21400978 rate=1.0` / logcat `connected` / `dumpsys` 的 `Client AppBindRecord com.bandwa.openadb` 任一命中 | 首次启动自动点「同意」使用协议并打开「维护诊断」页 |
 
 回滚：`python3 tools/android-car-boot/avd/provision.py --rollback`。只使用可信备份（优先设备端
 `/data/avd-orig`，退而用本地 `build/avd-orig/<abi>/`；两者都不可信则拒绝并提示重建 AVD）。两条路径

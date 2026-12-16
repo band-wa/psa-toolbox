@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[3]  # avd -> android-car-boot -> tools -> 仓库根
 ACB = ROOT / "tools" / "android-car-boot"
@@ -887,11 +889,190 @@ def install_system_service(dev: Device, ctx: Context) -> None:
         log(f"  当前安装：{path}")
 
 
-def install_app(dev: Device, ctx: Context) -> None:
+def _local_avd_name(dev: Device, expected: str | None) -> str:
+    # 仿真器控制台始终在主机上；不能将它和远程 ADB 服务的同名目标混用。
+    if any(os.environ.get(key) for key in (
+        "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT",
+    )):
+        raise ProvisionError("APP 初始化只支持默认本地 ADB 服务")
+    match = re.fullmatch(r"emulator-([0-9]{4})", dev.serial)
+    if not match or not 5554 <= int(match[1]) <= 5584 or int(match[1]) % 2:
+        raise ProvisionError("APP 初始化只支持本机 Android Emulator（emulator-5554 至 emulator-5584）")
+    lines = dev.out("emu", "avd", "name", timeout=10).splitlines()
+    if len(lines) != 2 or lines[1] != "OK" or not re.fullmatch(r"[A-Za-z0-9._-]+", lines[0]):
+        raise ProvisionError("无法通过本地 Emulator 控制台核实 AVD 名称")
+    if expected is not None and lines[0] != expected:
+        raise ProvisionError(f"AVD 名称不匹配：期望 {expected}，实测 {lines[0]}")
+    if (
+        dev.prop("ro.kernel.qemu") != "1"
+        or dev.prop("ro.build.version.sdk") != "28"
+        or dev.prop("ro.build.type") != "userdebug"
+        or not dev.prop("ro.build.fingerprint").endswith(":userdebug/test-keys")
+        or not dev.boot_completed()
+    ):
+        raise ProvisionError("APP 初始化需要已经启动的官方 Android 9 userdebug/test-keys AVD")
+    return lines[0]
+
+
+def _storage_optimize_disabled(xml: bytes | None) -> bytes:
+    try:
+        if xml is None:
+            root = ET.Element("map")
+        else:
+            # Android 的 SharedPreferences 不写 DTD；不要展开外部或自定义实体。
+            if b"<!DOCTYPE" in xml.upper() or b"\0" in xml:
+                raise ProvisionError("偏好 XML 使用非标准构造，未修改")
+            parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
+            root = ET.fromstring(xml, parser=parser)
+    except (ET.ParseError, LookupError, ValueError) as exc:
+        raise ProvisionError("偏好 XML 无法解析，未修改") from exc
+    if root.tag != "map":
+        raise ProvisionError("偏好 XML 不是 SharedPreferences map，未修改")
+    nodes = [node for node in root if node.get("name") == "storage_optimize"]
+    if len(nodes) > 1 or (nodes and (
+        nodes[0].tag != "boolean" or nodes[0].get("value") not in ("true", "false")
+    )):
+        raise ProvisionError("storage_optimize 重复或不是有效布尔，未修改")
+    if nodes and nodes[0].get("value") == "false":
+        assert xml is not None
+        return xml
+    node = nodes[0] if nodes else ET.SubElement(root, "boolean", name="storage_optimize")
+    node.set("value", "false")
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+
+
+def _prefs_bytes(dev: Device, script: str, data: bytes | None = None) -> bytes:
+    try:
+        proc = subprocess.run(
+            [dev.adb, "-s", dev.serial, "shell", "-T", script],
+            capture_output=True, timeout=20,
+            **({"stdin": subprocess.DEVNULL} if data is None else {"input": data}),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ProvisionError("AVD 偏好读写失败：无法执行或等待 ADB") from exc
+    if proc.returncode:
+        # 不把偏好内容或设备的任意 stderr 转发到终端。
+        raise ProvisionError(f"AVD 偏好读写前置校验或命令失败（exit {proc.returncode}）")
+    return proc.stdout
+
+
+_APP_STOPPED = (
+    'processes=$(ps -A -o NAME) || exit 1; '
+    'if printf "%s\\n" "$processes" | grep -Eq "^com[.]bandwa[.]openadb(:|$)"; then exit 1; fi'
+)
+_CONTEXT = "awk '{for(i=1;i<=NF;i++) if ($i ~ /^u:object_r:/) {print $i; exit}}'"
+
+
+def _prefs_meta(dev: Device, path: str, kind: str) -> tuple[int, int, str, int, str]:
+    q = shlex.quote(path)
+    meta = dev.shell(
+        f"[ ! -L {q} ] && [ {kind} {q} ] && "
+        f"stat -c '%u %g %a %h' {q} && ls -Zd {q} | {_CONTEXT}", check=True,
+    )
+    match = re.fullmatch(r"(\d+) (\d+) ([0-7]{3}) (\d+)\n"
+                         r"(u:object_r:(?:system_app_data_file|app_data_file):s\d+(?::c\d+(?:,c\d+)*)?)", meta)
+    if not match:
+        raise ProvisionError("无法确认 APP 私有目录或偏好文件的 owner/mode/SELinux 标签")
+    return int(match[1]), int(match[2]), match[3], int(match[4]), match[5]
+
+
+def initialize_app_preferences(dev: Device, expected_avd: str | None = None) -> None:
+    avd = _local_avd_name(dev, expected_avd)
+    if dev.shell("id -u", timeout=10, check=True) != "0":
+        ensure_root(dev)
+    uid_rows = dev.shell(f"cmd package list packages -U --user 0 {APP_PKG}", check=True)
+    uid = re.findall(rf"^package:{re.escape(APP_PKG)} uid:(\d+)$", uid_rows, re.M)
+    pkg = dev.shell(f"dumpsys package {APP_PKG}", check=True)
+    data_dirs = set(re.findall(r"^\s*dataDir=(\S+)$", pkg, re.M))
+    allowed_dirs = {f"/data/user/0/{APP_PKG}", f"/data/data/{APP_PKG}"}
+    if len(uid) != 1 or len(data_dirs) != 1 or not data_dirs <= allowed_dirs:
+        raise ProvisionError("无法核实用户 0 已安装的工具箱包、UID 和数据目录")
+    if dev.shell(f"{_APP_STOPPED}; echo STOPPED") != "STOPPED":
+        raise ProvisionError("请先关闭 AVD 上的工具箱；不会在进程运行时外部写入偏好")
+
+    data_dir = data_dirs.pop()
+    owner, group, _, _, context = _prefs_meta(dev, data_dir, "-d")
+    if owner != int(uid[0]) or group != owner or owner == 0:
+        raise ProvisionError("APP 数据目录所有者与包管理器 UID 不一致，未修改")
+    folder = data_dir + "/shared_prefs"
+    prefs = folder + "/com.bandwa.openadb.preferences.xml"
+    directory, target = shlex.quote(folder), shlex.quote(prefs)
+    state = dev.shell(
+        f"if [ -L {directory} ] || [ -L {target} ] || [ -L {target}.bak ] || [ -e {target}.bak ]; then "
+        f"echo INVALID; elif [ -f {target} ]; then echo EXISTS; elif [ -e {target} ]; then "
+        "echo INVALID; else echo MISSING; fi",
+        check=True,
+    )
+    if state not in ("EXISTS", "MISSING"):
+        raise ProvisionError("偏好目录/文件不符合预期，或有 Android 正等待恢复的 .bak，未修改")
+    original = None
+    mode = "660"  # Android 9 ContextImpl.MODE_PRIVATE
+    if state == "EXISTS":
+        old_uid, old_gid, mode, links, old_context = _prefs_meta(dev, prefs, "-f")
+        if (old_uid, old_gid, links, old_context) != (owner, group, 1, context):
+            raise ProvisionError("现有偏好文件的 owner/链接/SELinux 标签不符合 APP 数据目录，未修改")
+        original = _prefs_bytes(dev, f"cat {target}")
+
+    updated = _storage_optimize_disabled(original)
+    if updated == original:
+        log("== APP 初始化：storage_optimize 已关闭，无需改动")
+        return
+
+    if not dev.exists(folder):
+        # 等同于 Android 9 ContextImpl.ensurePrivateDirExists：0771、应用所属 identity。
+        dev.shell(
+            f"set -e; [ ! -L {directory} ]; mkdir -m 0771 {directory}; "
+            f"chown {owner}:{group} {directory}; restorecon {directory}", check=True,
+        )
+    dir_uid, dir_gid, _, _, dir_context = _prefs_meta(dev, folder, "-d")
+    if (dir_uid, dir_gid, dir_context) != (owner, group, context):
+        raise ProvisionError("shared_prefs owner/SELinux 标签不符合 APP 数据目录，未写偏好")
+    if original is not None:
+        BUILD_DIR.mkdir(parents=True, exist_ok=True)
+        backup = Path(tempfile.mkdtemp(prefix=f"avd-prefs-{avd}-", dir=BUILD_DIR)) / Path(prefs).name
+        with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+            output.write(original)
+        log(f"  原偏好备份（仅本机）：{backup}")
+        expected_state = (
+            f"[ ! -L {target} ] && [ -f {target} ] && "
+            f"[ \"$(stat -c '%u %g %a %h' {target})\" = '{owner} {group} {mode} 1' ] && "
+            f"[ \"$(ls -Zd {target} | {_CONTEXT})\" = {shlex.quote(context)} ] && "
+            f"[ \"$(sha256sum {target} | cut -d ' ' -f1)\" = {hashlib.sha256(original).hexdigest()} ]"
+        )
+    else:
+        expected_state = f"[ ! -e {target} ] && [ ! -L {target} ]"
+
+    # 无 ADB 公共暂存区：直接传入相同目录的唯一临时文件，然后原子替换。
+    staged = shlex.quote(folder + "/.psa-storage-optimize.XXXXXX")
+    digest = hashlib.sha256(updated).hexdigest()
+    _prefs_bytes(dev, f"""
+        set -e
+        [ ! -L {directory} ] && [ -d {directory} ] || exit 1
+        tmp=$(mktemp {staged})
+        trap 'rm -f "$tmp"' EXIT
+        cat > "$tmp"
+        chown {owner}:{group} "$tmp"
+        chmod {mode} "$tmp"
+        restorecon "$tmp"
+        [ "$(stat -c '%u %g %a %h' "$tmp")" = '{owner} {group} {mode} 1' ]
+        [ "$(ls -Zd "$tmp" | {_CONTEXT})" = {shlex.quote(context)} ]
+        [ "$(sha256sum "$tmp" | cut -d ' ' -f1)" = {digest} ]
+        {_APP_STOPPED}
+        [ ! -e {target}.bak ] && [ ! -L {target}.bak ] || exit 1
+        {expected_state} || exit 1
+        mv -f "$tmp" {target}
+    """, updated)
+    if dev.sha256(prefs) != digest:
+        raise ProvisionError("AVD 偏好写入后校验失败")
+    log("== APP 初始化：已关闭 storage_optimize（未启动 APP、未改使用协议）")
+
+
+def install_app(dev: Device, ctx: Context, expected_avd: str | None = None) -> None:
     if ctx.app is None:
         return
     log("== 安装 APP APK")
     log("  " + dev.install_apk(ctx.app))
+    initialize_app_preferences(dev, expected_avd)
 
 
 def reboot(dev: Device, timeout: int) -> None:
@@ -1147,7 +1328,7 @@ def _ui_prepare_app(dev: Device) -> bool:
         return False
 
 
-def run_verify(dev: Device, ctx: Context, args: argparse.Namespace) -> bool:
+def run_verify(dev: Device, ctx: Context, args: argparse.Namespace, *, app_ui: bool = False) -> bool:
     log(f"== 校验（{ctx.profile.abi} → {ctx.profile.slot_dir}/）")
     # rc 与槽位校验要读 /init*.rc、/system/framework，必须是 root（重启后 adbd 会掉回 shell）
     ensure_root(dev)
@@ -1190,7 +1371,7 @@ def run_verify(dev: Device, ctx: Context, args: argparse.Namespace) -> bool:
         checks.append(("probe CAR_LOADED_FROM=BootClassLoader", loaded, evidence or "no probe log"))
 
     app_installed = dev.pm_path(APP_PKG)
-    if ctx.app is not None or app_installed:
+    if app_ui and (ctx.app is not None or app_installed):
         log("== APP：验证 CarGateway" + ("" if ctx.app is not None else "（设备已安装）"))
         # PSAToolBoxService 未导出，shell 不能 am startservice；从 launcher 入口拉起（与手动点图标一致）
         dev.shell("logcat -c", timeout=60)
@@ -1329,14 +1510,14 @@ def plan_text(ctx: Context, args: argparse.Namespace) -> str:
     ]
     step = 6
     if ctx.app is not None:
-        lines.append(f"  {step}. adb install -r -d " + str(ctx.app))
+        lines.append(f"  {step}. 核实本机 AVD、安装 {ctx.app}，并关闭 APP 存储空间优化（不启动 APP）")
         step += 1
     if ctx.probe is not None:
         lines.append(f"  {step}. 安装 probe APK 并收集 CARPROBE 日志")
         step += 1
     lines += [
         f"  {step}. adb reboot，等待 sys.boot_completed=1",
-        f"  {step + 1}. 校验 jar sha、槽位缺失、zygote rc stock、服务来自 /system/app、probe/APP 日志",
+        f"  {step + 1}. 校验 jar sha、槽位缺失、zygote rc stock、服务来自 /system/app 及可选 probe",
         "回滚：python tools/android-car-boot/avd/provision.py --rollback",
         "（失败时脚本会自动尝试回滚已做的系统修改）",
     ]
@@ -1344,6 +1525,8 @@ def plan_text(ctx: Context, args: argparse.Namespace) -> str:
 
 
 def cmd_provision(dev: Device, ctx: Context, args: argparse.Namespace) -> int:
+    if ctx.app is not None:
+        _local_avd_name(dev, args.avd_name)
     info = preflight(dev, ctx)
     ensure_root(dev)
     ensure_system_rw(dev)
@@ -1355,7 +1538,7 @@ def cmd_provision(dev: Device, ctx: Context, args: argparse.Namespace) -> int:
         apply_boot_jar(dev, ctx)
         remove_slot_files(dev, ctx)
         install_system_service(dev, ctx)
-        install_app(dev, ctx)
+        install_app(dev, ctx, args.avd_name)
     except ProvisionError as exc:
         log("== 注入失败，尝试回滚")
         try:
@@ -1379,7 +1562,7 @@ def cmd_provision(dev: Device, ctx: Context, args: argparse.Namespace) -> int:
 
 def cmd_verify(dev: Device, ctx: Context, args: argparse.Namespace) -> int:
     info = preflight(dev, ctx)
-    verified = run_verify(dev, ctx, args)
+    verified = run_verify(dev, ctx, args, app_ui=True)
     write_state(ctx, args, info, [], verified, merge_missing=True)
     if not verified:
         raise ProvisionError("校验未通过")
@@ -1501,7 +1684,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--verify", action="store_true", help="校验（设备已注入并开机；会拉起 APP 做 UI 交互，不改系统镜像）")
+    mode.add_argument("--verify", action="store_true", help="校验（会拉起已安装 APP 并操作 UI，包括点击使用协议）")
+    mode.add_argument("--init-app", action="store_true", help="仅初始化已安装 APP（关闭存储空间优化，不启动 APP，需 --avd-name）")
     mode.add_argument("--rollback", action="store_true", help="还原原版 jar/槽位、删除系统服务并重启")
     mode.add_argument("--dry-run", action="store_true", help="只打印计划，不接触设备（ABI 按 --abi 或默认 x86_64 基线展示）")
     mode.add_argument(
@@ -1509,7 +1693,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="只读诊断：打印设备 ABI/槽位/原版指纹/备份状态，不修改设备",
     )
-    parser.add_argument("--serial", default=DEFAULT_SERIAL, help=f"adb 串口（默认 {DEFAULT_SERIAL}）")
+    parser.add_argument("--serial", help=f"adb 串口（默认 {DEFAULT_SERIAL}，--init-app 必填）")
+    parser.add_argument("--avd-name", help="期望的本机 AVD 名称（--init-app 必填，也可在 --apk 时指定）")
     parser.add_argument("--adb", default=find_adb(), help="adb 可执行文件路径")
     parser.add_argument(
         "--abi",
@@ -1534,11 +1719,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.init_app and (not args.avd_name or not args.serial or args.apk or args.probe_apk):
+        parser.error("--init-app 必须指定 --avd-name 和 --serial，且不接受 --apk 或 --probe-apk")
+    args.serial = args.serial or DEFAULT_SERIAL
     ctx = Context()
     ctx.serial = args.serial
     ctx.requested_abi = args.abi
 
     try:
+        if args.init_app:
+            initialize_app_preferences(Device(args.adb, args.serial), args.avd_name)
+            return 0
         if args.print_device_info:
             # 只读诊断不需要本地产物
             dev = Device(args.adb, args.serial)
