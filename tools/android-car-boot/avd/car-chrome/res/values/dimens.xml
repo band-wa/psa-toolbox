@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 原厂框架使用固定物理像素，不能换算成取整后的 dp。 -->
+    <dimen name="status_bar_height">80px</dimen>
+    <dimen name="status_bar_height_landscape">80px</dimen>
+    <dimen name="status_bar_height_portrait">80px</dimen>
+    <dimen name="navigation_bar_width">128px</dimen>
+    <dimen name="navigation_bar_width_car_mode">96dp</dimen>
+</resources>
