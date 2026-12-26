@@ -67,13 +67,18 @@ class ProjectionSettingsViewModel @Inject constructor(
         inactiveHint = "请先启动独立投屏，调整效果将实时呈现",
     )
 
+    private var defaultDpi = 0
+
     init {
         restoreSettings()
     }
 
     private fun restoreSettings() {
         val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-        val hasSecondaryDisplay = displayManager.displays.any { it.displayId != Display.DEFAULT_DISPLAY }
+        val secondary = displayManager.displays.firstOrNull { it.displayId != Display.DEFAULT_DISPLAY }
+        val metrics = android.util.DisplayMetrics()
+        secondary?.getRealMetrics(metrics)
+        defaultDpi = metrics.densityDpi.takeIf { it > 0 } ?: context.resources.displayMetrics.densityDpi
         val projectionApp = prefs.getString(KEY_PROJECTION_APP, "").orEmpty()
 
         mirrorHost.load(context)
@@ -81,7 +86,8 @@ class ProjectionSettingsViewModel @Inject constructor(
 
         _uiState.update {
             it.copy(
-                hasSecondaryDisplay = hasSecondaryDisplay,
+                hasSecondaryDisplay = secondary != null,
+                indieDpi = IndependentDisplayPresentation.densityOverride ?: defaultDpi,
                 isMirrorProjectionMode = prefs.getBoolean(KEY_MIRROR_MODE, true),
                 isAutoProjectionEnabled = prefs.getBoolean(KEY_AUTO_PROJECTION, false),
                 quickSwitchProjection = prefs.getBoolean(KEY_QUICK_SWITCH, false),
@@ -163,7 +169,26 @@ class ProjectionSettingsViewModel @Inject constructor(
         it.copy(scale = (it.scale + delta).coerceIn(SCALE_MIN, SCALE_MAX))
     }
 
-    fun resetIndie() = adjust(isMirror = false) { ProjectionAdjustState() }
+    fun changeIndieDpi(delta: Int) {
+        val dpi = (_uiState.value.indieDpi + delta).coerceIn(
+            IndependentDisplayPresentation.MIN_DPI,
+            IndependentDisplayPresentation.MAX_DPI,
+        )
+        if (dpi == _uiState.value.indieDpi) return
+        setIndieDpi(dpi)
+        indieHost.save(context)
+        indieHost.apply()
+    }
+
+    private fun setIndieDpi(dpi: Int) {
+        IndependentDisplayPresentation.densityOverride = dpi.takeUnless { it == defaultDpi }
+        _uiState.update { it.copy(indieDpi = dpi) }
+    }
+
+    fun resetIndie() {
+        setIndieDpi(defaultDpi)
+        adjust(isMirror = false) { ProjectionAdjustState() }
+    }
 
     private fun readHost(host: AdjustHost) = ProjectionAdjustState(
         offsetX = host.offsetX.get(),

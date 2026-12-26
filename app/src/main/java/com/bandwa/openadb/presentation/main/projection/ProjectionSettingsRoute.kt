@@ -59,6 +59,7 @@ fun ProjectionSettingsRoute(
         onResetMirror = viewModel::resetMirror,
         onMoveIndie = viewModel::moveIndie,
         onZoomIndie = viewModel::zoomIndie,
+        onChangeIndieDpi = viewModel::changeIndieDpi,
         onResetIndie = viewModel::resetIndie,
     )
 }
@@ -78,6 +79,7 @@ fun ProjectionSettingsScreen(
     onResetMirror: () -> Unit,
     onMoveIndie: (Float, Float) -> Unit,
     onZoomIndie: (Float) -> Unit,
+    onChangeIndieDpi: (Int) -> Unit,
     onResetIndie: () -> Unit,
 ) {
     val scrollState = rememberScrollState()
@@ -274,7 +276,7 @@ fun ProjectionSettingsScreen(
                     text = "独立投屏显示调整",
                     showInfoButton = true,
                     infoClickListen = {
-                        infoDialogContent = "用方向键调整独立投屏窗口在仪表盘上的位置，用加减按钮调整窗口大小（会影响App内部布局）。调整会实时生效。"
+                        infoDialogContent = "方向键移动画面，缩放等比例调整整幅画面。调高 DPI 会放大应用内的文字和控件，可能改变布局。恢复默认会重置位置、缩放和 DPI。"
                     }
                 )
                 ProjectionAdjustControls(
@@ -283,6 +285,8 @@ fun ProjectionSettingsScreen(
                     scale = uiState.indieAdjust.scale,
                     onMove = onMoveIndie,
                     onZoom = onZoomIndie,
+                    dpi = uiState.indieDpi,
+                    onChangeDpi = onChangeIndieDpi,
                     onReset = onResetIndie,
                 )
             }
@@ -304,6 +308,8 @@ fun ProjectionSettingsScreen(
     }
 }
 
+private const val DPI_STEP = 10
+
 private const val DEFAULT_POSITION_STEP = 5f
 
 private const val LONG_PRESS_POSITION_STEP = 20f
@@ -320,6 +326,8 @@ private fun ProjectionAdjustControls(
     onMove: (Float, Float) -> Unit,
     onZoom: (Float) -> Unit,
     onReset: () -> Unit,
+    dpi: Int? = null,
+    onChangeDpi: (Int) -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -389,6 +397,25 @@ private fun ProjectionAdjustControls(
         }
     }
 
+    if (dpi != null) {
+        Row(
+            modifier = Modifier
+                .padding(top = 16.dp)
+                .fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(text = "−") { onChangeDpi(-DPI_STEP) }
+            Text(
+                modifier = Modifier.padding(horizontal = 20.dp),
+                text = "$dpi DPI",
+                style = AppTheme.typography.titleLarge,
+                color = AppTheme.colors.textColorPrimary
+            )
+            TextButton(text = "+") { onChangeDpi(DPI_STEP) }
+        }
+    }
+
     Text(
         modifier = Modifier
             .padding(top = 16.dp)
@@ -425,6 +452,7 @@ fun ProjectionSettingsScreenPreview() {
             onResetMirror = {},
             onMoveIndie = { _, _ -> },
             onZoomIndie = {},
+            onChangeIndieDpi = {},
             onResetIndie = {},
         )
     }

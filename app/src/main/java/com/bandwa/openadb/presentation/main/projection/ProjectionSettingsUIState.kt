@@ -23,5 +23,7 @@ data class ProjectionSettingsUIState(
 
     val mirrorAdjust: ProjectionAdjustState = ProjectionAdjustState(),
 
+    val indieDpi: Int = 0,
+
     val indieAdjust: ProjectionAdjustState = ProjectionAdjustState(),
 )

@@ -44,6 +44,10 @@ class IndependentDisplayPresentation(
 
         var scale = 1.0f
 
+        const val MIN_DPI = 100
+        const val MAX_DPI = 480
+        var densityOverride: Int? = null
+
         private var activePresentation: IndependentDisplayPresentation? = null
 
         val isActive: Boolean get() = activePresentation != null
@@ -55,6 +59,7 @@ class IndependentDisplayPresentation(
 
         fun applyAdjustments() {
             activePresentation?.applyWindowLayout()
+            activePresentation?.applyDensity()
         }
 
         fun loadFromPrefs(context: android.content.Context) {
@@ -62,6 +67,7 @@ class IndependentDisplayPresentation(
             offsetX = prefs.getFloat(KEY_OFFSET_X, 0f)
             offsetY = prefs.getFloat(KEY_OFFSET_Y, 0f)
             scale = prefs.getFloat(KEY_SCALE, 1.0f)
+            densityOverride = prefs.getInt(KEY_DPI, 0).takeIf { it in MIN_DPI..MAX_DPI }
         }
 
         fun saveToPrefs(context: android.content.Context) {
@@ -70,6 +76,7 @@ class IndependentDisplayPresentation(
                 .putFloat(KEY_OFFSET_X, offsetX)
                 .putFloat(KEY_OFFSET_Y, offsetY)
                 .putFloat(KEY_SCALE, scale)
+                .putInt(KEY_DPI, densityOverride ?: 0)
                 .apply()
         }
 
@@ -77,6 +84,7 @@ class IndependentDisplayPresentation(
         private const val KEY_OFFSET_X = "indie_offset_x"
         private const val KEY_OFFSET_Y = "indie_offset_y"
         private const val KEY_SCALE = "indie_scale"
+        private const val KEY_DPI = "indie_dpi"
     }
 
     private var virtualDisplay: VirtualDisplay? = null
@@ -84,6 +92,7 @@ class IndependentDisplayPresentation(
     private var displayWidth: Int = 0
     private var displayHeight: Int = 0
     private var displayDensity: Int = 0
+    private var appliedDensity = 0
 
     private var session: Job? = null
     private var mirror: VirtualDisplay? = null
@@ -156,32 +165,15 @@ class IndependentDisplayPresentation(
         setupSurfaceView()
     }
 
-    private var surfaceCreatedCalled = false
-
     private fun setupSurfaceView() {
+        // 固定渲染缓冲区，窗口缩放只改变仪表上的画面大小。
+        surfaceView.holder.setFixedSize(displayWidth, displayHeight)
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
-                val w = surfaceView.width.coerceAtLeast((displayWidth * scale).toInt().coerceAtLeast(1))
-                val h = surfaceView.height.coerceAtLeast((displayHeight * scale).toInt().coerceAtLeast(1))
-                createVirtualDisplay(holder.surface, w, h)
-                surfaceCreatedCalled = true
+                createVirtualDisplay(holder.surface)
             }
 
-            override fun surfaceChanged(
-                holder: SurfaceHolder,
-                format: Int,
-                width: Int,
-                height: Int
-            ) {
-                if (surfaceCreatedCalled && virtualDisplay != null) {
-                    try {
-                        virtualDisplay?.resize(width, height, displayDensity)
-                        mirror?.resize(width, height, displayDensity)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "resize VirtualDisplay failed: ${e.message}")
-                    }
-                }
-            }
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 releaseVirtualDisplay()
@@ -189,13 +181,27 @@ class IndependentDisplayPresentation(
         })
     }
 
-    private fun createVirtualDisplay(surface: Surface, width: Int, height: Int) {
+    private fun applyDensity() {
+        val vd = virtualDisplay ?: return
+        val dpi = densityOverride ?: displayDensity
+        if (dpi == appliedDensity) return
+        try {
+            vd.resize(displayWidth, displayHeight, dpi)
+            appliedDensity = dpi
+        } catch (e: RuntimeException) {
+            Log.e(TAG, "Failed to set density to $dpi", e)
+            Toast.makeText(context, "调整 DPI 失败，请重新启动独立投屏", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun createVirtualDisplay(surface: Surface) {
         releaseVirtualDisplay()
         session = CoroutineScope(Dispatchers.Main.immediate).launch {
             try {
                 val dm = context.getSystemService(DisplayManager::class.java)
+                appliedDensity = densityOverride ?: displayDensity
                 val vd = checkNotNull(dm.createVirtualDisplay(
-                    VIRTUAL_DISPLAY_NAME, width, height, displayDensity, surface,
+                    VIRTUAL_DISPLAY_NAME, displayWidth, displayHeight, appliedDensity, surface,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
@@ -204,6 +210,7 @@ class IndependentDisplayPresentation(
                 val id = vd.display.displayId
                 check(placeApp(id)) { "Target did not appear on display $id" }
                 activePresentation = this@IndependentDisplayPresentation
+                applyAdjustments()
                 Toast.makeText(context, "独立投屏已启动", Toast.LENGTH_SHORT).show()
                 Log.i(TAG, "$targetPackage ready on display $id")
                 followForeground(vd, surface)
@@ -329,7 +336,7 @@ class IndependentDisplayPresentation(
                 // 仅在主屏操作目标应用期间镜像。
                 vd.surface = null
                 mirror = checkNotNull(context.getSystemService(DisplayManager::class.java).createVirtualDisplay(
-                    "Projection", surfaceView.width, surfaceView.height, displayDensity, surface,
+                    "Projection", displayWidth, displayHeight, displayDensity, surface,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
                 ))
                 Log.i(TAG, "Operating $targetPackage on main display")
