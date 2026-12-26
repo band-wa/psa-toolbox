@@ -149,6 +149,7 @@ class PSAToolBoxService : Service() {
 
     private var musicJob: Job? = null
     private var mapJob: Job? = null
+    private var autoProjectionJob: Job? = null
     private var projectionJob: Job? = null
 
     private var mHasFocusList = false
@@ -200,14 +201,16 @@ class PSAToolBoxService : Service() {
 
             ToolBoxServiceWrapper.ACTION_START_INDEPENDENT_PROJECTION -> {
                 if (!isIndependentProjectionRunning) {
-                    startIndependentProjection()
+                    if (intent.getBooleanExtra(EXTRA_AUTO_PROJECTION, false)) {
+                        scheduleIndependentProjection()
+                    } else {
+                        startIndependentProjection()
+                    }
                 }
             }
 
             ToolBoxServiceWrapper.ACTION_STOP_INDEPENDENT_PROJECTION -> {
-                if (isIndependentProjectionRunning) {
-                    stopIndependentProjection()
-                }
+                stopIndependentProjection()
             }
 
             ToolBoxServiceWrapper.ACTION_START_FULLSCREEN_GESTURE -> {
@@ -838,6 +841,7 @@ class PSAToolBoxService : Service() {
     }
 
     private fun startMirrorProjection() {
+        autoProjectionJob?.cancel()
         try {
             if (isIndependentProjectionRunning) {
                 stopIndependentProjection()
@@ -861,7 +865,34 @@ class PSAToolBoxService : Service() {
         Toast.makeText(this, "仪表投屏已暂停", Toast.LENGTH_SHORT).show()
     }
 
+    private fun independentScreen() =
+        getSystemService(DisplayManager::class.java).displays.firstOrNull {
+            it.displayId != Display.DEFAULT_DISPLAY && it.isValid && it.state != Display.STATE_OFF &&
+                it.name != "IndependentAppDisplay" && it.name != "Projection"
+        }
+
+    private fun scheduleIndependentProjection() {
+        if (autoProjectionJob?.isActive == true) return
+        autoProjectionJob = serviceScope.launch {
+            delay(10_000)
+            val prefs = getMyPrefs()
+            repeat(10) {
+                if (!prefs.getBoolean("is_auto_projection", false) ||
+                    prefs.getBoolean("is_mirror_projection_mode", true) || isIndependentProjectionRunning
+                ) return@launch
+                val pkg = prefs.getString("projection_app", null) ?: return@launch
+                if (independentScreen() != null && packageManager.getLaunchIntentForPackage(pkg) != null) {
+                    startIndependentProjection()
+                    return@launch
+                }
+                delay(2_000)
+            }
+            Log.w(Utils.SERVICE_TAG, "Auto projection timed out waiting for display/app")
+        }
+    }
+
     private fun startIndependentProjection() {
+        autoProjectionJob?.cancel()
         try {
             val prefs = getSharedPreferences("MyPrefs", Context.MODE_PRIVATE)
             val targetPackage = prefs.getString("projection_app", "")
@@ -877,8 +908,7 @@ class PSAToolBoxService : Service() {
                 return
             }
 
-            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-            val secondaryDisplay = dm.displays.firstOrNull { it.displayId != android.view.Display.DEFAULT_DISPLAY }
+            val secondaryDisplay = independentScreen()
             if (secondaryDisplay == null) {
                 Toast.makeText(this, "未检测到副屏，独立投屏不可用", Toast.LENGTH_SHORT).show()
                 return
@@ -892,9 +922,14 @@ class PSAToolBoxService : Service() {
             independentDisplayPresentation = null
 
             independentDisplayPresentation = IndependentDisplayPresentation(this, secondaryDisplay, targetPackage)
+            independentDisplayPresentation?.setOnDismissListener {
+                if (independentDisplayPresentation === it) {
+                    independentDisplayPresentation = null
+                    isIndependentProjectionRunning = false
+                }
+            }
             independentDisplayPresentation?.show()
             isIndependentProjectionRunning = true
-            Toast.makeText(this, "独立投屏已启动", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Log.e(Utils.SERVICE_TAG, "startIndependentProjection failed: ${e.message}", e)
             Toast.makeText(this, "独立投屏启动失败", Toast.LENGTH_SHORT).show()
@@ -903,6 +938,7 @@ class PSAToolBoxService : Service() {
     }
 
     private fun stopIndependentProjection() {
+        autoProjectionJob?.cancel()
         try {
             independentDisplayPresentation?.dismiss()
             independentDisplayPresentation = null
@@ -933,6 +969,7 @@ class PSAToolBoxService : Service() {
     }
 
     companion object {
+        const val EXTRA_AUTO_PROJECTION = "auto_projection"
         const val EXTRA_ACTION_KEY = "ACTION_KEY"
 
         @Volatile

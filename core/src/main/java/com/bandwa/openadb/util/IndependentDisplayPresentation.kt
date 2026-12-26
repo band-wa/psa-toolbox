@@ -1,11 +1,13 @@
 package com.bandwa.openadb.util
 
+import android.app.ActivityManager
 import android.app.Presentation
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Gravity
@@ -16,8 +18,12 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -77,7 +83,8 @@ class IndependentDisplayPresentation(
     private var displayHeight: Int = 0
     private var displayDensity: Int = 0
 
-    private val scope = CoroutineScope(Dispatchers.IO)
+    private var session: Job? = null
+    private val activityManager = context.getSystemService(ActivityManager::class.java)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -179,46 +186,38 @@ class IndependentDisplayPresentation(
     }
 
     private fun createVirtualDisplay(surface: Surface, width: Int, height: Int) {
-        scope.launch {
+        releaseVirtualDisplay()
+        session = CoroutineScope(Dispatchers.Main.immediate).launch {
             try {
-                val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-
-                val w = width.coerceAtLeast(1)
-                val h = height.coerceAtLeast(1)
-
-                virtualDisplay = dm.createVirtualDisplay(
-                    VIRTUAL_DISPLAY_NAME,
-                    w,
-                    h,
-                    displayDensity,
-                    surface,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
-                            or DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-                            or DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
-                )
-
-                val displayId = virtualDisplay?.display?.displayId
-                if (displayId == null) {
-                    Log.e(TAG, "VirtualDisplay created but displayId is null")
-                    return@launch
-                }
-
-                withContext(Dispatchers.Main) {
-                    activePresentation = this@IndependentDisplayPresentation
-                    placeAppOnVirtualDisplay(displayId)
-                }
+                val dm = context.getSystemService(DisplayManager::class.java)
+                val vd = checkNotNull(dm.createVirtualDisplay(
+                    VIRTUAL_DISPLAY_NAME, width, height, displayDensity, surface,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+                ))
+                virtualDisplay = vd
+                val id = vd.display.displayId
+                check(placeApp(id)) { "Target did not appear on display $id" }
+                activePresentation = this@IndependentDisplayPresentation
+                Toast.makeText(context, "独立投屏已启动", Toast.LENGTH_SHORT).show()
+                Log.i(TAG, "$targetPackage ready on display $id")
+                monitorTask(id)
             } catch (e: Exception) {
-                Log.e(TAG, "createVirtualDisplay failed: ${e.message}", e)
+                if (isActive) {
+                    Log.e(TAG, "Independent projection failed", e)
+                    Toast.makeText(context, "独立投屏失败", Toast.LENGTH_SHORT).show()
+                    dismiss()
+                }
             }
         }
     }
 
     private fun releaseVirtualDisplay() {
-        try {
-            virtualDisplay?.release()
-        } catch (e: Exception) {
-            Log.e(TAG, "release VirtualDisplay failed: ${e.message}")
-        }
+        if (activePresentation === this) activePresentation = null
+        session?.cancel()
+        session = null
+        virtualDisplay?.release()
         virtualDisplay = null
     }
 
@@ -233,43 +232,56 @@ class IndependentDisplayPresentation(
         w.setAttributes(attrs)
     }
 
-    private fun placeAppOnVirtualDisplay(displayId: Int) {
-        val running = AtmsHelper.findRunningTask(targetPackage)
-        if (running != null) {
-            val ok = AtmsHelper.moveTaskToDisplay(running.stackId, displayId)
-            if (ok) return
-            Log.w(TAG, "Stack migration failed, falling back to fresh launch")
-        }
-
-        launchTargetApp(displayId)
+    private suspend fun task() = withContext(Dispatchers.IO) {
+        AtmsHelper.findRunningTask(targetPackage)
     }
 
-    private fun launchTargetApp(displayId: Int) {
-        try {
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(targetPackage)
-            if (launchIntent == null) {
-                Log.e(TAG, "No launch intent for package: $targetPackage")
-                return
-            }
+    private suspend fun move(stack: Int, display: Int) = withContext(Dispatchers.IO) {
+        AtmsHelper.moveTaskToDisplay(stack, display)
+    }
 
-            val component = launchIntent.component ?: run {
-                Log.e(TAG, "No component in launch intent for: $targetPackage")
-                return
+    // am 返回成功时仍可能复用其他屏幕上的任务。
+    private suspend fun placeApp(id: Int): Boolean {
+        repeat(4) { attempt ->
+            val current = task()
+            if (current?.displayId == id && current.visible) return true
+            if (current == null || (current.displayId == id && attempt > 0) ||
+                (current.displayId != id && !move(current.stackId, id))
+            ) {
+                val component = context.packageManager.getLaunchIntentForPackage(targetPackage)?.component
+                if (component != null) {
+                    val result = withContext(Dispatchers.IO) {
+                        ShellUtils.exec("am start --display $id -n '${component.flattenToShortString()}'")
+                    }
+                    if (!result.isSuccess || "Error" in result.output) Log.w(TAG, result.output)
+                }
             }
-            val componentName = component.flattenToShortString()
+            delay(1000L + attempt * 500L)
+            if (task()?.let { it.displayId == id && it.visible } == true) return true
+        }
+        return false
+    }
 
-            val cmd = "am start --display $displayId -n $componentName 2>&1"
-            ShellUtils.exec(cmd)
-        } catch (e: Exception) {
-            Log.e(TAG, "launchTargetApp failed: ${e.message}", e)
+    @Suppress("DEPRECATION")
+    private fun hasTargetTask() = activityManager.getRunningTasks(16).any {
+        it.baseActivity?.packageName == targetPackage || it.topActivity?.packageName == targetPackage
+    }
+
+    private suspend fun monitorTask(id: Int) {
+        val recoveryDeadline = SystemClock.elapsedRealtime() + 30_000
+        var recoveries = 0
+        while (true) {
+            delay(3_000)
+            if (!hasTargetTask() && task() == null) {
+                check(SystemClock.elapsedRealtime() < recoveryDeadline && recoveries++ < 2 && placeApp(id)) {
+                    "Projected task lost"
+                }
+            }
         }
     }
 
     override fun onStop() {
         super.onStop()
-        if (activePresentation == this) {
-            activePresentation = null
-        }
         releaseVirtualDisplay()
     }
 }

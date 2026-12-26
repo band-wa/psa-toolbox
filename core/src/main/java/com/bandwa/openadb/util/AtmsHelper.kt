@@ -8,7 +8,8 @@ object AtmsHelper {
 
     data class RunningTask(
         val stackId: Int,
-        val displayId: Int
+        val displayId: Int,
+        val visible: Boolean
     )
 
     fun findRunningTask(packageName: String): RunningTask? {
@@ -19,45 +20,42 @@ object AtmsHelper {
                 return null
             }
 
-            val lines = output.lines()
-            var currentStackId = -1
-            var currentDisplayId = -1
-
-            for (line in lines) {
-                val trimmed = line.trim()
-
-                val headerMatch = Regex("Stack\\s+id=(\\d+).*displayId=(\\d+)").find(trimmed)
-                if (headerMatch != null) {
-                    currentStackId = headerMatch.groupValues[1].toIntOrNull() ?: -1
-                    currentDisplayId = headerMatch.groupValues[2].toIntOrNull() ?: -1
-                }
-
-                if (trimmed.contains(packageName) &&
-                    extractTaskId(trimmed) != null &&
-                    currentStackId >= 0 &&
-                    currentDisplayId >= 0
-                ) {
-                    return RunningTask(currentStackId, currentDisplayId)
-                }
-            }
-
-            null
+            parseTask(output, packageName)
         } catch (e: Exception) {
             Log.e(TAG, "findRunningTask failed: ${e.message}", e)
             null
         }
     }
 
-    private fun extractTaskId(line: String): Int? {
-        return Regex("taskId=(\\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull()
+    private val header = Regex("""Stack\s+id=(\d+).*displayId=(\d+)""")
+    private val task = Regex("""taskId=\d+:\s+([^/\s]+)/""")
+
+    internal fun parseTask(output: String, packageName: String): RunningTask? {
+        var stack: MatchResult? = null
+        var fallback: RunningTask? = null
+        for (line in output.lineSequence()) {
+            val text = line.trim()
+            if (text.startsWith("Stack ")) {
+                stack = header.find(text)
+                continue
+            }
+            val ids = stack?.groupValues ?: continue
+            if (task.find(text)?.groupValues?.get(1) != packageName) continue
+            val visible = "visible=true" in text && "topActivity=ComponentInfo{$packageName/" in text
+            val candidate = RunningTask(ids[1].toInt(), ids[2].toInt(), visible)
+            if (visible) return candidate
+            if (fallback == null) fallback = candidate
+        }
+        return fallback
     }
 
     fun moveTaskToDisplay(stackId: Int, displayId: Int): Boolean {
         val cmd = "am display move-stack $stackId $displayId 2>&1"
         return try {
-            val output = ShellUtils.exec(cmd).output
+            val result = ShellUtils.exec(cmd)
+            val output = result.output
 
-            val failed = output.contains("Error", ignoreCase = true)
+            val failed = !result.isSuccess || output.contains("Error", ignoreCase = true)
                 || output.contains("Exception", ignoreCase = true)
                 || output.contains("not found", ignoreCase = true)
                 || output.contains("Unknown", ignoreCase = true)

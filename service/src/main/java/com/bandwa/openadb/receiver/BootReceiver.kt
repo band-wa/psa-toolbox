@@ -30,6 +30,17 @@ class BootReceiver : BroadcastReceiver() {
             val isAutoProjectionEnabled = sharedPrefs.getBoolean("is_auto_projection", false)
             val shouldAutoClearSD = sharedPrefs.getBoolean("shouldAutoClearSD", false)
 
+            // 广播结束后进程可能被回收，由前台服务负责延迟启动。
+            val independentApp = if (isAutoProjectionEnabled &&
+                !sharedPrefs.getBoolean("is_mirror_projection_mode", true)
+            ) sharedPrefs.getString("projection_app", null) else null
+            if (!independentApp.isNullOrBlank()) {
+                context.startForegroundService(Intent(context, PSAToolBoxService::class.java).apply {
+                    putExtra(PSAToolBoxService.EXTRA_ACTION_KEY, ToolBoxServiceWrapper.ACTION_START_INDEPENDENT_PROJECTION)
+                    putExtra(PSAToolBoxService.EXTRA_AUTO_PROJECTION, true)
+                })
+            }
+
             CoroutineScope(Dispatchers.IO).launch {
                 if (shouldRunUserSh) {
                     ShellUtils.exec("sh /data/data/com.bandwa.openadb/scriptFiles/user.sh")
@@ -48,16 +59,8 @@ class BootReceiver : BroadcastReceiver() {
                     }
                 }
 
-                if (isAutoProjectionEnabled) {
-                    val isMirrorMode = sharedPrefs.getBoolean("is_mirror_projection_mode", true)
-                    if (isMirrorMode) {
-                        startProjection(context, this)
-                    } else {
-                        val serviceIntent = Intent(context, PSAToolBoxService::class.java).apply {
-                            putExtra(PSAToolBoxService.EXTRA_ACTION_KEY, ToolBoxServiceWrapper.ACTION_START_INDEPENDENT_PROJECTION)
-                        }
-                        context.startService(serviceIntent)
-                    }
+                if (isAutoProjectionEnabled && sharedPrefs.getBoolean("is_mirror_projection_mode", true)) {
+                    startProjection(context, this)
                 }
 
                 if (shouldAutoClearSD) {
@@ -68,7 +71,7 @@ class BootReceiver : BroadcastReceiver() {
 
                 val bootAutoStartApps = sharedPrefs.getStringSet("bootAutoStartApps", emptySet()) ?: emptySet()
                 if (bootAutoStartApps.isNotEmpty()) {
-                    for (pkg in bootAutoStartApps.sorted()) {
+                    for (pkg in bootAutoStartApps.filterNot { it == independentApp }.sorted()) {
                         try {
                             val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)
                             if (launchIntent != null) {
