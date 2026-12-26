@@ -36,7 +36,6 @@ import com.bandwa.openadb.presentation.ui.AppTheme
 import com.bandwa.openadb.presentation.ui.LiquidDialog
 import com.bandwa.openadb.presentation.ui.LocalThemeManager
 import com.bandwa.openadb.presentation.ui.PSAHelperThemePreview
-import com.bandwa.openadb.presentation.ui.success_500
 import com.bandwa.openadb.preview.CombinedThemePreviews
 import com.google.accompanist.drawablepainter.rememberDrawablePainter
 
@@ -204,13 +203,6 @@ fun ProjectionSettingsScreen(
                         )
                     }
                 }
-
-                Text(
-                    modifier = Modifier.padding(top = 24.dp),
-                    text = "投屏期间，被投屏的应用在主屏将无法打开，关闭投屏后恢复",
-                    style = AppTheme.typography.titleLarge,
-                    color = success_500,
-                )
             }
 
             SelectionText(

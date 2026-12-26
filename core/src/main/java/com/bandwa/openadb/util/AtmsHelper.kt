@@ -49,6 +49,12 @@ object AtmsHelper {
         return fallback
     }
 
+    internal fun isExternalLaunch(line: String, packageName: String, targetUid: Int): Boolean {
+        val caller = line.substringAfterLast(" from uid ", "").substringBefore(' ').toIntOrNull()
+        return caller != null && caller != targetUid && line.startsWith("START ") &&
+            "android.intent.category.LAUNCHER" in line && "cmp=$packageName/" in line
+    }
+
     fun moveTaskToDisplay(stackId: Int, displayId: Int): Boolean {
         val cmd = "am display move-stack $stackId $displayId 2>&1"
         return try {

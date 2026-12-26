@@ -28,4 +28,11 @@ class AtmsHelperTest {
         assertNull(AtmsHelper.parseTask("$header\n${task.replace(pkg, pkg + "pro")} $top", pkg))
         assertNull(AtmsHelper.parseTask("$header\nStack id=?\n$task $top", pkg))
     }
+
+    @Test fun distinguishesLauncherFromBaiduSplashRedirect() {
+        val intent = "START u0 {act=android.intent.action.MAIN cat=[android.intent.category.LAUNCHER] cmp=$pkg/"
+        assertEquals(true, AtmsHelper.isExternalLaunch(intent + ".SlashActivity} from uid 10030", pkg, 10053))
+        assertEquals(false, AtmsHelper.isExternalLaunch(intent + "com.baidu.baidumaps.MapsActivity} from uid 10053", pkg, 10053))
+        assertEquals(false, AtmsHelper.isExternalLaunch("START u0 {cmp=$pkg/.SlashActivity} from uid 1000", pkg, 10053))
+    }
 }

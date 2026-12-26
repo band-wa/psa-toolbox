@@ -22,10 +22,12 @@ import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 class IndependentDisplayPresentation(
     context: Context,
@@ -84,6 +86,7 @@ class IndependentDisplayPresentation(
     private var displayDensity: Int = 0
 
     private var session: Job? = null
+    private var mirror: VirtualDisplay? = null
     private val activityManager = context.getSystemService(ActivityManager::class.java)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -173,6 +176,7 @@ class IndependentDisplayPresentation(
                 if (surfaceCreatedCalled && virtualDisplay != null) {
                     try {
                         virtualDisplay?.resize(width, height, displayDensity)
+                        mirror?.resize(width, height, displayDensity)
                     } catch (e: Exception) {
                         Log.e(TAG, "resize VirtualDisplay failed: ${e.message}")
                     }
@@ -202,7 +206,7 @@ class IndependentDisplayPresentation(
                 activePresentation = this@IndependentDisplayPresentation
                 Toast.makeText(context, "独立投屏已启动", Toast.LENGTH_SHORT).show()
                 Log.i(TAG, "$targetPackage ready on display $id")
-                monitorTask(id)
+                followForeground(vd, surface)
             } catch (e: Exception) {
                 if (isActive) {
                     Log.e(TAG, "Independent projection failed", e)
@@ -217,6 +221,8 @@ class IndependentDisplayPresentation(
         if (activePresentation === this) activePresentation = null
         session?.cancel()
         session = null
+        mirror?.release()
+        mirror = null
         virtualDisplay?.release()
         virtualDisplay = null
     }
@@ -263,16 +269,71 @@ class IndependentDisplayPresentation(
     }
 
     @Suppress("DEPRECATION")
+    private fun foreground() = activityManager.getRunningTasks(1).firstOrNull()?.topActivity?.packageName
+
+    @Suppress("DEPRECATION")
     private fun hasTargetTask() = activityManager.getRunningTasks(16).any {
         it.baseActivity?.packageName == targetPackage || it.topActivity?.packageName == targetPackage
     }
 
-    private suspend fun monitorTask(id: Int) {
+    // Android 9 可能将桌面请求交给副屏原任务，启动页跳转也会改变焦点。
+    private suspend fun followForeground(vd: VirtualDisplay, surface: Surface) = coroutineScope {
+        val requested = AtomicBoolean()
+        val uid = context.packageManager.getApplicationInfo(targetPackage, 0).uid
+        val process = ProcessBuilder(
+            "logcat", "-b", "system", "-v", "raw", "-T", "1",
+            "-e", "START .*android.intent.category.LAUNCHER.*cmp=${targetPackage.replace(".", "[.]")}/",
+            "ActivityManager:I", "*:S"
+        ).start()
+        val reader = launch(Dispatchers.IO) {
+            process.inputStream.bufferedReader().useLines { lines ->
+                for (line in lines) {
+                    if (!isActive) break
+                    if (AtmsHelper.isExternalLaunch(line, targetPackage, uid)) requested.set(true)
+                }
+            }
+        }
+        try {
+            monitorTask(vd, surface, requested)
+        } finally {
+            reader.cancel()
+            process.destroy()
+        }
+    }
+
+    private suspend fun monitorTask(vd: VirtualDisplay, surface: Surface, requested: AtomicBoolean) {
+        val id = vd.display.displayId
         val recoveryDeadline = SystemClock.elapsedRealtime() + 30_000
+        var ticks = 0
         var recoveries = 0
         while (true) {
-            delay(3_000)
-            if (!hasTargetTask() && task() == null) {
+            delay(if (mirror == null) 200 else 100)
+            val open = requested.getAndSet(false)
+            if (mirror != null && foreground() != targetPackage) {
+                mirror?.release()
+                mirror = null
+                vd.surface = surface
+                if (task() == null) {
+                    check(SystemClock.elapsedRealtime() < recoveryDeadline && recoveries++ < 2) { "Task exited" }
+                }
+                check(placeApp(id)) { "Could not return task to instrument display" }
+            } else if (mirror == null && open) {
+                delay(150)
+                if (foreground() != targetPackage) continue
+                val current = task() ?: continue
+                if (current.displayId != 0 && (current.displayId != id || !move(current.stackId, 0))) continue
+                if (task()?.let { it.displayId == 0 && it.visible } != true || foreground() != targetPackage) {
+                    check(placeApp(id))
+                    continue
+                }
+                // 仅在主屏操作目标应用期间镜像。
+                vd.surface = null
+                mirror = checkNotNull(context.getSystemService(DisplayManager::class.java).createVirtualDisplay(
+                    "Projection", surfaceView.width, surfaceView.height, displayDensity, surface,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
+                ))
+                Log.i(TAG, "Operating $targetPackage on main display")
+            } else if (mirror == null && ++ticks % 15 == 0 && !hasTargetTask() && task() == null) {
                 check(SystemClock.elapsedRealtime() < recoveryDeadline && recoveries++ < 2 && placeApp(id)) {
                     "Projected task lost"
                 }
