@@ -3,6 +3,7 @@ package com.bandwa.openadb.util
 import android.app.ActivityManager
 import android.app.Presentation
 import android.content.Context
+import android.graphics.Color
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Build
@@ -18,6 +19,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,7 +60,7 @@ class IndependentDisplayPresentation(
         }
 
         fun applyAdjustments() {
-            activePresentation?.applyWindowLayout()
+            activePresentation?.applySurfaceLayout()
             activePresentation?.applyDensity()
         }
 
@@ -138,35 +140,20 @@ class IndependentDisplayPresentation(
                     )
             }
 
-            w.setLayout(
-                android.widget.RelativeLayout.LayoutParams.MATCH_PARENT,
-                android.widget.RelativeLayout.LayoutParams.MATCH_PARENT
-            )
+            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
             w.setGravity(Gravity.TOP or Gravity.START)
         }
 
-        applyWindowLayout()
-
-        val layout = android.widget.RelativeLayout(context)
-        layout.layoutParams = android.widget.RelativeLayout.LayoutParams(
-            android.widget.RelativeLayout.LayoutParams.MATCH_PARENT,
-            android.widget.RelativeLayout.LayoutParams.MATCH_PARENT
-        )
-
+        val layout = FrameLayout(context).apply { setBackgroundColor(Color.BLACK) }
         surfaceView = SurfaceView(context)
-        surfaceView.id = View.generateViewId()
-        val surfaceParams = android.widget.RelativeLayout.LayoutParams(
-            android.widget.RelativeLayout.LayoutParams.MATCH_PARENT,
-            android.widget.RelativeLayout.LayoutParams.MATCH_PARENT
-        )
-        layout.addView(surfaceView, surfaceParams)
-
-        setContentView(layout)
+        applySurfaceLayout()
+        layout.addView(surfaceView)
         setupSurfaceView()
+        setContentView(layout)
     }
 
     private fun setupSurfaceView() {
-        // 固定渲染缓冲区，窗口缩放只改变仪表上的画面大小。
+        // 固定渲染缓冲区，缩放只改变仪表上的画面大小。
         surfaceView.holder.setFixedSize(displayWidth, displayHeight)
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
@@ -234,15 +221,14 @@ class IndependentDisplayPresentation(
         virtualDisplay = null
     }
 
-    fun applyWindowLayout() {
-        val w = window ?: return
-        val attrs = w.attributes
-        attrs.gravity = Gravity.TOP or Gravity.START
-        attrs.x = offsetX.toInt()
-        attrs.y = offsetY.toInt()
-        attrs.width = (displayWidth * scale).toInt().coerceAtLeast(1)
-        attrs.height = (displayHeight * scale).toInt().coerceAtLeast(1)
-        w.setAttributes(attrs)
+    private fun applySurfaceLayout() {
+        // Android 9 仅移动全屏窗口时可能不刷新副屏，固定窗口并重新布局内部画面。
+        val width = (displayWidth * scale).toInt().coerceAtLeast(1)
+        val height = (displayHeight * scale).toInt().coerceAtLeast(1)
+        surfaceView.layoutParams = FrameLayout.LayoutParams(width, height, Gravity.TOP or Gravity.START).apply {
+            leftMargin = offsetX.toInt()
+            topMargin = offsetY.toInt()
+        }
     }
 
     private suspend fun task() = withContext(Dispatchers.IO) {
